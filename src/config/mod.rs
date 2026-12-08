@@ -699,12 +699,23 @@ fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
+fn is_non_relative_repos_dir(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+        || is_tilde_path(path)
+        || path.is_absolute()
+        || path.has_root()
+        || matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+}
+
 fn resolve_repos_dir_with(
     repos_dir: &Path,
     config_path: &Path,
     cwd: impl FnOnce() -> Option<PathBuf>,
 ) -> PathBuf {
-    if repos_dir.as_os_str().is_empty() || is_tilde_path(repos_dir) || repos_dir.is_absolute() {
+    if is_non_relative_repos_dir(repos_dir) {
         return repos_dir.to_path_buf();
     }
 
@@ -2941,6 +2952,21 @@ repos = [
         .expect("Failed to write config.toml");
         let empty_cfg = Config::load_from_file(&config_path).expect("Config should load");
         assert_eq!(empty_cfg.repos_dir, PathBuf::new());
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \"/var/repos\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let rooted_cfg = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(rooted_cfg.repos_dir, PathBuf::from("/var/repos"));
+
+        if cfg!(windows) {
+            assert_eq!(
+                resolve_repos_dir_with(Path::new("C:relative"), &config_path, || None),
+                PathBuf::from("C:relative")
+            );
+        }
     }
 
     #[test]
