@@ -23,6 +23,10 @@
   - Required global configuration field `repos_dir` specifying where remote repositories are cloned and cached.
   - Does not assume any implicit default directory; must be explicitly configured in `config.toml` (e.g. `repos_dir = "~/.local/share/botai/repos"` or `repos_dir = "~/code/repos"`).
   - Can be overridden at runtime via the `BOTAI_REPOS_DIR` environment variable.
+  - Relative paths (e.g. `"../.."`, `"."`, `"./repos"`, `"../shared-repos"`) configured in `config.toml` are resolved against the directory containing the configuration file and lexically normalized (collapsing `.` and `..` segments consistently whether or not the target directory already exists).
+  - Tilde-prefixed paths (`"~"`, `"~/..."`) remain home-relative and are expanded against the user's home directory; absolute paths are used as-is.
+  - `BOTAI_REPOS_DIR` overrides `repos_dir` at runtime without being re-based against the config file directory (tilde expansion still applies).
+  - When configuration is parsed from an in-memory string (`Config::load_from_str`) without an associated file path, relative `repos_dir` values remain untouched.
 - **Central Repositories Registry (`[repos]`) & Reusable Definitions**:
   - Optional top-level `[repos.<name>]` configuration table allowing repositories and their canonical build/setup pipelines to be defined once and reused across multiple templates.
   - Fields for `[repos.<name>]`:
@@ -85,6 +89,7 @@ default_agent = "claude"
 theme = "tokyo-night"
 
 # Central directory where remote repositories are cloned and cached (required).
+# Relative paths (e.g. "../..") are resolved relative to this config file's directory.
 # Can also be overridden at runtime by setting the BOTAI_REPOS_DIR environment variable.
 repos_dir = "~/.local/share/botai/repos"
 

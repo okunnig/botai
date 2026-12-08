@@ -160,3 +160,65 @@ repos = [
     assert!(md_content.contains("web-frontend"));
     assert!(md_content.contains("local-shared"));
 }
+
+#[test]
+fn test_integration_relative_repos_dir_resolved_against_config_folder() {
+    let temp_dir = TempDir::new().expect("Failed to create tempdir");
+    let upstream_api = create_mock_upstream_repo(&temp_dir, "upstreams/api-service");
+
+    let nested_config_dir = temp_dir.path().join("nested").join("config");
+    fs::create_dir_all(&nested_config_dir).expect("create nested config dir");
+    let config_path = nested_config_dir.join("config.toml");
+
+    let toml_content = format!(
+        r#"
+default_agent = "claude"
+repos_dir = "../.."
+
+[agents.claude]
+command = "echo"
+args = ["started"]
+
+[templates.platform]
+description = "Platform template"
+repos = [
+    "file://{}"
+]
+"#,
+        upstream_api.to_string_lossy().replace('\\', "/")
+    );
+
+    fs::write(&config_path, toml_content).expect("write config");
+
+    let config = Config::load_from_file(&config_path).expect("load config");
+    assert_eq!(config.repos_dir, temp_dir.path());
+    assert_eq!(config.resolved_repos_dir(), temp_dir.path());
+
+    let resolved = config
+        .resolve_template_repos("platform")
+        .expect("resolve platform repos");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].local_path, temp_dir.path().join("api-service"));
+
+    let clone_url = resolved[0]
+        .clone_url
+        .as_deref()
+        .expect("expected clone url for file:// repo");
+    clone_repo(clone_url, &resolved[0].local_path).expect("clone repo");
+    assert!(temp_dir
+        .path()
+        .join("api-service")
+        .join("README.md")
+        .exists());
+
+    let project_dir = temp_dir.path().join("my-project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+    let worktree_path = project_dir.join("api-service");
+    create_worktree(&resolved[0].local_path, &worktree_path, "my-project")
+        .expect("create worktree");
+    assert!(worktree_path.exists());
+    assert_eq!(
+        get_current_branch(&worktree_path).expect("branch"),
+        "my-project"
+    );
+}

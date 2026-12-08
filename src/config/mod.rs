@@ -82,6 +82,7 @@ default_agent = "claude"
 theme = "tokyo-night"
 
 # Central directory where remote repositories are cloned and cached (required).
+# Relative paths (e.g. "../..") are resolved relative to this config file's directory.
 # Can also be overridden at runtime by setting the BOTAI_REPOS_DIR environment variable.
 repos_dir = "~/.local/share/botai/repos"
 
@@ -196,16 +197,31 @@ pub fn is_git_url(s: &str) -> bool {
         || s.starts_with("file://")
 }
 
+fn is_tilde_path(path: &Path) -> bool {
+    let path_str = path.to_string_lossy();
+    path_str == "~" || path_str.starts_with("~/") || (cfg!(windows) && path_str.starts_with("~\\"))
+}
+
 /// Expands a leading tilde (`~`) in a path into the user's home directory.
 pub fn expand_tilde<P: AsRef<Path>>(path: P) -> PathBuf {
     let path = path.as_ref();
     let path_str = path.to_string_lossy();
-    if path_str.starts_with("~/") || path_str == "~" {
+    if is_tilde_path(path) {
         if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
             if path_str == "~" {
                 return home;
             }
-            return home.join(path_str.trim_start_matches("~/"));
+            let rest = path_str
+                .strip_prefix("~/")
+                .or_else(|| {
+                    if cfg!(windows) {
+                        path_str.strip_prefix("~\\")
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(&path_str);
+            return home.join(rest);
         }
     }
     path.to_path_buf()
@@ -643,6 +659,71 @@ pub(crate) fn parent_or_cwd(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Lexically normalizes `.` and `..` path components without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth: usize = 0;
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                out.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn resolve_repos_dir_with(
+    repos_dir: &Path,
+    config_path: &Path,
+    cwd: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    if repos_dir.as_os_str().is_empty() || is_tilde_path(repos_dir) || repos_dir.is_absolute() {
+        return repos_dir.to_path_buf();
+    }
+
+    let config_dir = parent_or_cwd(config_path);
+    let base_dir = if config_dir.is_absolute() {
+        config_dir.to_path_buf()
+    } else if let Some(cwd) = cwd() {
+        cwd.join(config_dir)
+    } else {
+        config_dir.to_path_buf()
+    };
+
+    normalize_path(&base_dir.join(repos_dir))
+}
+
+fn resolve_repos_dir_from_config_file(repos_dir: &Path, config_path: &Path) -> PathBuf {
+    resolve_repos_dir_with(repos_dir, config_path, || std::env::current_dir().ok())
+}
+
 fn default_shell() -> String {
     #[cfg(windows)]
     let shell = "cmd.exe";
@@ -710,9 +791,15 @@ impl Config {
     }
 
     /// Loads configuration from a file path.
+    ///
+    /// Relative `repos_dir` values (excluding tilde-prefixed paths such as `~/...`)
+    /// are resolved against the directory containing `path` and lexically normalized.
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        let content = std::fs::read_to_string(&path)?;
-        Self::load_from_str(&content)
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path)?;
+        let mut config = Self::load_from_str(&content)?;
+        config.repos_dir = resolve_repos_dir_from_config_file(&config.repos_dir, path);
+        Ok(config)
     }
 
     /// Resolves the default configuration file path based on platform standards:
@@ -2699,5 +2786,204 @@ repos = [
             Config::find_in_ancestors_with_home(cwd_rel, Some(&canonical_cwd)),
             Config::find_in_ancestors_with_home(&canonical_cwd, Some(&canonical_cwd))
         );
+    }
+
+    #[test]
+    fn test_normalize_path_collapses_dot_and_parent_segments() {
+        assert_eq!(
+            normalize_path(Path::new("/a/b/c/../..")),
+            PathBuf::from("/a")
+        );
+        assert_eq!(normalize_path(Path::new("/a/./b/.")), PathBuf::from("/a/b"));
+        assert_eq!(normalize_path(Path::new("/a/../../..")), PathBuf::from("/"));
+        assert_eq!(normalize_path(Path::new("a/b/../..")), PathBuf::from("."));
+        assert_eq!(
+            normalize_path(Path::new("a/../../b")),
+            PathBuf::from("..").join("b")
+        );
+        assert_eq!(
+            normalize_path(Path::new("../..")),
+            PathBuf::from("..").join("..")
+        );
+    }
+
+    #[test]
+    fn test_load_from_file_resolves_relative_repos_dir_against_config_folder() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create tempdir");
+        let nested_dir = temp_dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested_dir).expect("Failed to create nested config dir");
+        let config_path = nested_dir.join("config.toml");
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \"../..\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let config = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(config.repos_dir, temp_dir.path());
+        assert_eq!(config.resolved_repos_dir(), temp_dir.path());
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \".\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let config_dot = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(config_dot.repos_dir, nested_dir);
+        assert_eq!(config_dot.resolved_repos_dir(), nested_dir);
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \"./repos\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let config_sub = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(config_sub.repos_dir, nested_dir.join("repos"));
+        assert_eq!(config_sub.resolved_repos_dir(), nested_dir.join("repos"));
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \"../../future_repos\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let config_future = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(
+            config_future.repos_dir,
+            temp_dir.path().join("future_repos")
+        );
+        assert_eq!(
+            config_future.resolved_repos_dir(),
+            temp_dir.path().join("future_repos")
+        );
+    }
+
+    #[test]
+    fn test_resolve_repos_dir_with_relative_config_path() {
+        let cwd = if cfg!(windows) {
+            PathBuf::from(r"C:\work\a\b")
+        } else {
+            PathBuf::from("/work/a/b")
+        };
+        let work_root = cwd.parent().unwrap().parent().unwrap();
+        let work_a = cwd.parent().unwrap();
+
+        assert_eq!(
+            resolve_repos_dir_with(Path::new("../.."), Path::new("config.toml"), || Some(
+                cwd.clone()
+            )),
+            work_root
+        );
+        assert_eq!(
+            resolve_repos_dir_with(Path::new("../.."), Path::new("./sub/config.toml"), || Some(
+                cwd.clone()
+            )),
+            work_a
+        );
+        assert_eq!(
+            resolve_repos_dir_with(
+                Path::new("../.."),
+                Path::new("../other/config.toml"),
+                || { Some(cwd.clone()) }
+            ),
+            work_root
+        );
+        assert_eq!(
+            resolve_repos_dir_with(Path::new("../.."), Path::new("sub/config.toml"), || None),
+            PathBuf::from("..")
+        );
+    }
+
+    #[test]
+    fn test_load_from_file_preserves_absolute_tilde_and_empty_repos_dir() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create tempdir");
+        let config_dir = temp_dir.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).expect("Failed to create config dir");
+        let config_path = config_dir.join("config.toml");
+
+        let abs_repos = temp_dir.path().join("abs_repos");
+        let abs_escaped = abs_repos.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &config_path,
+            format!("default_agent = \"claude\"\nrepos_dir = \"{abs_escaped}\"\n"),
+        )
+        .expect("Failed to write config.toml");
+        let abs_cfg = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(abs_cfg.repos_dir, abs_repos);
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \"~/.local/share/botai/repos\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let tilde_sub_cfg = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(
+            tilde_sub_cfg.repos_dir,
+            PathBuf::from("~/.local/share/botai/repos")
+        );
+        assert_eq!(
+            tilde_sub_cfg.resolved_repos_dir(),
+            expand_tilde("~/.local/share/botai/repos")
+        );
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \"~\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let tilde_only_cfg = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(tilde_only_cfg.repos_dir, PathBuf::from("~"));
+        assert_eq!(tilde_only_cfg.resolved_repos_dir(), expand_tilde("~"));
+
+        std::fs::write(
+            &config_path,
+            "default_agent = \"claude\"\nrepos_dir = \"\"\n",
+        )
+        .expect("Failed to write config.toml");
+        let empty_cfg = Config::load_from_file(&config_path).expect("Config should load");
+        assert_eq!(empty_cfg.repos_dir, PathBuf::new());
+    }
+
+    #[test]
+    fn test_load_from_str_keeps_relative_repos_dir_verbatim() {
+        let config = Config::load_from_str("default_agent = \"claude\"\nrepos_dir = \"../..\"\n")
+            .expect("Config should parse");
+        assert_eq!(config.repos_dir, PathBuf::from("../.."));
+    }
+
+    #[test]
+    fn test_load_from_file_relative_repos_dir_resolves_template_repos() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create tempdir");
+        let config_dir = temp_dir.path().join("nested").join("cfg");
+        std::fs::create_dir_all(&config_dir).expect("Failed to create config dir");
+        let config_path = config_dir.join("config.toml");
+
+        let toml = r#"
+default_agent = "claude"
+repos_dir = "../.."
+
+[templates.app]
+repos = [
+    "https://github.com/org/api.git",
+    "my-service"
+]
+"#;
+        std::fs::write(&config_path, toml).expect("Failed to write config.toml");
+
+        let config = Config::load_from_file(&config_path).expect("Config should load");
+        let resolved = config
+            .resolve_template_repos("app")
+            .expect("Template repos should resolve");
+
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].name, "api");
+        assert_eq!(resolved[0].local_path, temp_dir.path().join("api"));
+        assert_eq!(
+            resolved[0].clone_url.as_deref(),
+            Some("https://github.com/org/api.git")
+        );
+
+        assert_eq!(resolved[1].name, "my-service");
+        assert_eq!(resolved[1].local_path, temp_dir.path().join("my-service"));
+        assert_eq!(resolved[1].clone_url, None);
     }
 }
