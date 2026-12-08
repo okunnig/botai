@@ -432,3 +432,52 @@ repos = []
     // Calling reload again without disk modification returns Ok(false)
     assert!(matches!(app.reload_config(), Ok(false)));
 }
+
+#[test]
+fn test_integration_reload_config_resolves_updated_relative_repos_dir() {
+    let tmp = tempdir().expect("tempdir");
+    let cwd = tmp.path().to_path_buf();
+    let nested_dir = tmp.path().join("nested").join("cfg");
+    fs::create_dir_all(&nested_dir).expect("create nested config dir");
+    let config_file = nested_dir.join("config.toml");
+
+    let initial_toml = r#"
+default_agent = "claude"
+repos_dir = "./initial_repos"
+
+[templates.t1]
+repos = []
+"#;
+    fs::write(&config_file, initial_toml).expect("write initial config");
+
+    let config = Config::load_from_file(&config_file).expect("load initial config");
+    let mut dashboard = DashboardState::from_env(&config, &cwd).with_config_path(&config_file);
+    let mut app = TuiApp::new(SessionRegistry::new())
+        .with_config(config)
+        .with_config_path(&config_file)
+        .with_cwd(cwd);
+
+    assert_eq!(dashboard.config.repos_dir, nested_dir.join("initial_repos"));
+    assert_eq!(app.config.repos_dir, nested_dir.join("initial_repos"));
+
+    std::thread::sleep(Duration::from_millis(20));
+    let updated_toml = r#"
+default_agent = "claude"
+repos_dir = "../.."
+
+[templates.t1]
+repos = []
+
+[templates.t2]
+repos = []
+"#;
+    fs::write(&config_file, updated_toml).expect("write updated config");
+
+    assert!(matches!(dashboard.reload_config(), Ok(true)));
+    assert!(matches!(app.reload_config(), Ok(true)));
+
+    assert_eq!(dashboard.config.repos_dir, tmp.path());
+    assert_eq!(app.config.repos_dir, tmp.path());
+    assert_eq!(dashboard.config.resolved_repos_dir(), tmp.path());
+    assert_eq!(app.config.resolved_repos_dir(), tmp.path());
+}
