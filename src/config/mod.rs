@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use thiserror::Error;
+
+/// Relative candidate config path segments checked in each directory during upward traversal
+/// (in priority order).
+pub const CWD_CONFIG_CANDIDATES: &[&[&str]] = &[&[".botai", "config.toml"], &[".botai.toml"]];
 
 use crate::tui::Theme;
 
@@ -592,6 +597,45 @@ impl Default for UpdateConfig {
     }
 }
 
+/// Lightweight filesystem fingerprint for detecting file creation, modification, or deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileStamp {
+    pub exists: bool,
+    pub modified: Option<SystemTime>,
+    pub len: Option<u64>,
+}
+
+impl FileStamp {
+    /// Captures existence, modification time, and byte length for `path` (regular files only).
+    pub fn from_path(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Self {
+                exists: true,
+                modified: meta.modified().ok(),
+                len: Some(meta.len()),
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// Reconstructs a `FileStamp` from legacy `(modified, len)` fields.
+    pub fn from_legacy(modified: Option<SystemTime>, len: Option<u64>) -> Self {
+        Self {
+            exists: len.is_some(),
+            modified,
+            len,
+        }
+    }
+}
+
+/// Outcome of a dynamic configuration reload check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadedConfig {
+    pub config: Config,
+    pub path: PathBuf,
+    pub stamp: FileStamp,
+}
+
 /// The directory containing `path`; `.` for a bare file name.
 pub(crate) fn parent_or_cwd(path: &Path) -> &Path {
     path.parent()
@@ -683,6 +727,120 @@ impl Config {
         config_override
             .map(Path::to_path_buf)
             .or_else(Self::default_path)
+    }
+
+    /// Searches `cwd` and its ancestor directories up to `home_dir` (inclusive) for
+    /// `.botai/config.toml` or `.botai.toml`, returning the first matching regular file.
+    ///
+    /// When `cwd` is outside `home_dir` (or `home_dir` is `None`), traversal continues up to
+    /// the filesystem root.
+    pub fn find_in_ancestors_with_home(cwd: &Path, home_dir: Option<&Path>) -> Option<PathBuf> {
+        let start = if cwd.is_relative() {
+            dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+        } else {
+            cwd.to_path_buf()
+        };
+        let canonical_home =
+            home_dir.map(|h| dunce::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+        let mut current = Some(start.as_path());
+
+        while let Some(dir) = current {
+            for segments in CWD_CONFIG_CANDIDATES {
+                let candidate = segments
+                    .iter()
+                    .fold(dir.to_path_buf(), |acc, seg| acc.join(seg));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+
+            if let Some(ref home) = canonical_home {
+                let canonical_dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                if &canonical_dir == home {
+                    break;
+                }
+            }
+
+            current = dir.parent();
+        }
+
+        None
+    }
+
+    /// Searches `cwd` and ancestor directories up to `$HOME` (inclusive) for
+    /// `.botai/config.toml` or `.botai.toml`.
+    pub fn find_in_ancestors(cwd: &Path) -> Option<PathBuf> {
+        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        Self::find_in_ancestors_with_home(cwd, home.as_deref())
+    }
+
+    /// Resolves the active configuration path with explicit `home_dir` and `default_path`
+    /// parameters for deterministic testing:
+    /// `config_override` -> `find_in_ancestors_with_home(cwd, home_dir)` -> `default_path`.
+    pub fn resolve_path_with_home(
+        config_override: Option<&Path>,
+        cwd: &Path,
+        home_dir: Option<&Path>,
+        default_path: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if let Some(override_path) = config_override {
+            return Some(override_path.to_path_buf());
+        }
+        Self::find_in_ancestors_with_home(cwd, home_dir).or(default_path)
+    }
+
+    /// Resolves the active configuration file from `cwd`:
+    /// 1. Explicit `--config` override (`config_override`), if provided.
+    /// 2. Upward traversal from `cwd` to `$HOME` (inclusive) checking `.botai/config.toml`
+    ///    then `.botai.toml` in each directory.
+    /// 3. Platform default [`Config::default_path`].
+    pub fn resolve_path_from_cwd(config_override: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        Self::resolve_path_with_home(config_override, cwd, home.as_deref(), Self::default_path())
+    }
+
+    /// Re-evaluates the active configuration file (re-traversing from `cwd` when
+    /// `dynamic_resolution` is true) and reloads it if the resolved path or its
+    /// filesystem stamp changed.
+    pub fn reload_if_changed(
+        current_path: Option<&Path>,
+        prev_stamp: FileStamp,
+        cwd: &Path,
+        dynamic_resolution: bool,
+    ) -> Result<Option<ReloadedConfig>, ConfigError> {
+        let target_path = if dynamic_resolution {
+            Self::resolve_path_from_cwd(None, cwd).or_else(|| current_path.map(Path::to_path_buf))
+        } else {
+            current_path.map(Path::to_path_buf)
+        };
+
+        let Some(path) = target_path else {
+            return Ok(None);
+        };
+
+        let path_changed = current_path != Some(path.as_path());
+        let curr_stamp = FileStamp::from_path(&path);
+        let stamp_changed = curr_stamp.exists != prev_stamp.exists
+            || (curr_stamp.exists
+                && !(curr_stamp.modified.is_some()
+                    && curr_stamp.modified == prev_stamp.modified
+                    && curr_stamp.len == prev_stamp.len));
+
+        if !path_changed && !stamp_changed {
+            return Ok(None);
+        }
+
+        let config = if curr_stamp.exists {
+            Self::load_from_file(&path)?
+        } else {
+            Self::default()
+        };
+
+        Ok(Some(ReloadedConfig {
+            config,
+            path,
+            stamp: curr_stamp,
+        }))
     }
 
     /// Resolves the effective central repository directory, respecting:
@@ -2373,5 +2531,173 @@ repos = [
         )
         .unwrap();
         assert!(!cfg.update.check_on_startup);
+    }
+
+    #[test]
+    fn test_find_in_ancestors_prefers_dot_botai_config_toml_over_dot_botai_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = home.join("work");
+        std::fs::create_dir_all(work.join(".botai")).unwrap();
+
+        let dot_dir_cfg = work.join(".botai").join("config.toml");
+        let dot_file_cfg = work.join(".botai.toml");
+        std::fs::write(
+            &dot_file_cfg,
+            "default_agent = \"claude\"\nrepos_dir = \".repos\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &dot_dir_cfg,
+            "default_agent = \"agy\"\nrepos_dir = \".repos\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&work, Some(&home)),
+            Some(dot_dir_cfg)
+        );
+
+        std::fs::remove_file(work.join(".botai").join("config.toml")).unwrap();
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&work, Some(&home)),
+            Some(dot_file_cfg)
+        );
+    }
+
+    #[test]
+    fn test_find_in_ancestors_traverses_upward_and_prefers_closer_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let parent = home.join("org");
+        let child = parent.join("team").join("service");
+        std::fs::create_dir_all(parent.join(".botai")).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+
+        let parent_cfg = parent.join(".botai").join("config.toml");
+        std::fs::write(
+            &parent_cfg,
+            "default_agent = \"claude\"\nrepos_dir = \".repos\"\n",
+        )
+        .unwrap();
+
+        // Child has no local config -> resolves parent/.botai/config.toml
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&child, Some(&home)),
+            Some(parent_cfg)
+        );
+
+        // Closer .botai.toml in team/ beats parent/.botai/config.toml
+        let team_cfg = parent.join("team").join(".botai.toml");
+        std::fs::write(
+            &team_cfg,
+            "default_agent = \"agy\"\nrepos_dir = \".repos\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&child, Some(&home)),
+            Some(team_cfg)
+        );
+    }
+
+    #[test]
+    fn test_find_in_ancestors_stops_inclusively_at_home_and_handles_outside_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let above_home = tmp.path();
+        let home = above_home.join("home");
+        let project = home.join("projects").join("app");
+        let outside = above_home.join("external").join("app");
+        let default_cfg = home.join(".config").join("botai").join("config.toml");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Config above $HOME must NOT be picked up when CWD is inside $HOME
+        let above_cfg = above_home.join(".botai.toml");
+        std::fs::write(
+            &above_cfg,
+            "default_agent = \"claude\"\nrepos_dir = \".repos\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&project, Some(&home)),
+            None
+        );
+        assert_eq!(
+            Config::resolve_path_with_home(None, &project, Some(&home), Some(default_cfg.clone())),
+            Some(default_cfg.clone())
+        );
+
+        // Config directly in $HOME IS checked (inclusive)
+        let home_cfg = home.join(".botai.toml");
+        std::fs::write(
+            &home_cfg,
+            "default_agent = \"agy\"\nrepos_dir = \".repos\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&project, Some(&home)),
+            Some(home_cfg.clone())
+        );
+        assert_eq!(
+            Config::resolve_path_with_home(None, &project, Some(&home), Some(default_cfg.clone())),
+            Some(home_cfg)
+        );
+
+        // CWD outside $HOME traverses up to root (finding above_cfg)
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&outside, Some(&home)),
+            Some(above_cfg.clone())
+        );
+        // If no ancestor config exists outside $HOME, falls back to default_cfg
+        std::fs::remove_file(&above_cfg).unwrap();
+        assert_eq!(
+            Config::resolve_path_with_home(None, &outside, Some(&home), Some(default_cfg.clone())),
+            Some(default_cfg)
+        );
+    }
+
+    #[test]
+    fn test_resolve_path_override_bypasses_traversal_and_ignores_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = home.join("work");
+        std::fs::create_dir_all(work.join(".botai")).unwrap();
+
+        // Directory named .botai.toml/ must be ignored
+        std::fs::create_dir_all(work.join(".botai.toml")).unwrap();
+        assert_eq!(
+            Config::find_in_ancestors_with_home(&work, Some(&home)),
+            None
+        );
+
+        // Regular .botai/config.toml in CWD is bypassed when --config override is provided
+        let cwd_cfg = work.join(".botai").join("config.toml");
+        std::fs::write(
+            &cwd_cfg,
+            "default_agent = \"claude\"\nrepos_dir = \".repos\"\n",
+        )
+        .unwrap();
+        let override_cfg = tmp.path().join("explicit.toml");
+        let default_cfg = home.join(".config").join("botai").join("config.toml");
+
+        assert_eq!(
+            Config::resolve_path_with_home(
+                Some(&override_cfg),
+                &work,
+                Some(&home),
+                Some(default_cfg)
+            ),
+            Some(override_cfg)
+        );
+    }
+
+    #[test]
+    fn test_find_in_ancestors_handles_relative_cwd() {
+        let cwd_rel = Path::new(".");
+        let canonical_cwd = dunce::canonicalize(cwd_rel).expect("canonicalize relative cwd");
+        assert_eq!(
+            Config::find_in_ancestors_with_home(cwd_rel, Some(&canonical_cwd)),
+            Config::find_in_ancestors_with_home(&canonical_cwd, Some(&canonical_cwd))
+        );
     }
 }

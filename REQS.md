@@ -12,9 +12,13 @@
 ---
 
 ## 2. Configuration & Template Management
-- **Declarative TOML Configuration**: Project templates and agent tool definitions are configured via a user configuration file:
-  - Linux / macOS: `~/.config/botai/config.toml` (or `$XDG_CONFIG_HOME/botai/config.toml`)
-  - Windows: `%APPDATA%\botai\config.toml`
+- **Declarative TOML Configuration**: Project templates and agent tool definitions are configured via a user configuration file, resolved dynamically from the current working directory (`CWD`):
+  - **Explicit Override (`--config <FILE>`)**: Bypasses directory traversal and uses `<FILE>` directly.
+  - **Upward CWD Traversal**: When `--config` is not specified, `botai` traverses upward from `CWD` to `$HOME` (inclusive), checking `.botai/config.toml` then `.botai.toml` in each directory (`is_file()`). The first matching file wins and replaces the global configuration without merging with higher ancestors or the default config. If `CWD` is outside `$HOME`, traversal continues up to the filesystem root before falling back.
+  - **Platform Default Fallback**: If no `.botai/config.toml` or `.botai.toml` is found during traversal:
+    - Linux / macOS: `~/.config/botai/config.toml` (or `$XDG_CONFIG_HOME/botai/config.toml`)
+    - Windows: `%APPDATA%\botai\config.toml`
+  - **Subcommand Behavior**: `botai edit` opens the dynamically resolved configuration file, whereas `botai init` always targets `--config <FILE>` or the platform default configuration path.
 - **Central Repositories Directory (`repos_dir`)**:
   - Required global configuration field `repos_dir` specifying where remote repositories are cloned and cached.
   - Does not assume any implicit default directory; must be explicitly configured in `config.toml` (e.g. `repos_dir = "~/.local/share/botai/repos"` or `repos_dir = "~/code/repos"`).
@@ -56,6 +60,7 @@
   - `Config` is designed as a pure, lightweight data structure containing parsed configuration without filesystem path tracking or self-reloading responsibilities.
   - Runtime application state containers (`TuiApp` and `DashboardState`) track the configuration file path (`config_path`), last known filesystem modification time (`config_last_modified` / `mtime`), and file size (`config_file_len` / `len`).
   - When initiating project creation (opening the project creation modal via `n`/`c` on the dashboard, via the in-session launcher shortcut, or submitting creation), `botai` checks both filesystem modification time (`mtime`) and file size (`len`) against `config_last_modified` and `config_file_len`. If both `mtime` and `len` are unchanged, disk reloading is skipped (returning `Ok(false)`), avoiding redundant I/O and deserialization. When either timestamp or file size changes, configuration is reloaded from disk (returning `Ok(true)`), immediately updating active templates and settings. Checking both attributes ensures robust cross-platform change detection even within coarse timestamp intervals (e.g. Windows NTFS ~15ms timestamp granularity).
+  - When `--config` was not explicitly passed (`dynamic_config_resolution`), reloading also re-evaluates `Config::resolve_path_from_cwd` so creating or deleting a closer `.botai/config.toml` or `.botai.toml` dynamically switches the active configuration path.
   - Enables users to add, update, or remove templates and agent tools in `config.toml` (e.g. via `botai edit` in another terminal or an external editor) and immediately select and instantiate them without restarting `botai`.
   - **Graceful Error Handling**: If the configuration file on disk contains invalid TOML syntax or cannot be read while being edited, `botai` gracefully retains the last valid active configuration without crashing or interrupting running sessions.
 - **Configuration Template Generation (`botai init`)**:

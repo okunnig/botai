@@ -26,7 +26,7 @@ use ratatui::{
     Terminal,
 };
 
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, FileStamp};
 use crate::notify::NotificationService;
 use crate::project::ProjectBuilder;
 use crate::session::{
@@ -75,6 +75,7 @@ pub struct TuiApp {
     pub config_path: Option<PathBuf>,
     pub config_last_modified: Option<std::time::SystemTime>,
     pub config_file_len: Option<u64>,
+    pub dynamic_config_resolution: bool,
     pub update_rx: Option<std::sync::mpsc::Receiver<UpdateStatus>>,
     pub update_notice: Option<String>,
 }
@@ -295,6 +296,7 @@ impl TuiApp {
             config_path: None,
             config_last_modified: None,
             config_file_len: None,
+            dynamic_config_resolution: false,
             update_rx: None,
             update_notice: None,
         }
@@ -344,6 +346,11 @@ impl TuiApp {
             self.config_path = dashboard.config_path.clone();
             self.config_last_modified = dashboard.config_last_modified;
             self.config_file_len = dashboard.config_file_len;
+        }
+        if self.dynamic_config_resolution {
+            dashboard.dynamic_config_resolution = true;
+        } else if dashboard.dynamic_config_resolution {
+            self.dynamic_config_resolution = true;
         }
         self.dashboard = Some(dashboard);
         self
@@ -445,50 +452,60 @@ impl TuiApp {
         self
     }
 
+    /// Enables or disables upward CWD config re-resolution during dynamic reloads.
+    pub fn with_dynamic_config_resolution(mut self, enabled: bool) -> Self {
+        self.dynamic_config_resolution = enabled;
+        if let Some(dashboard) = &mut self.dashboard {
+            dashboard.dynamic_config_resolution = enabled;
+        }
+        self
+    }
+
     /// Reloads configuration from disk if a configuration file path is known and valid.
     /// Updates `self.config` and the dashboard's configuration/templates if active.
     pub fn reload_config(&mut self) -> Result<bool, ConfigError> {
-        let path_opt = self
+        let current_path = self
             .config_path
             .clone()
             .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_path.clone()));
+        let last_modified = self
+            .config_last_modified
+            .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_last_modified));
+        let last_len = self
+            .config_file_len
+            .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_file_len));
+        let dynamic = self.dynamic_config_resolution
+            || self
+                .dashboard
+                .as_ref()
+                .is_some_and(|d| d.dynamic_config_resolution);
 
-        if let Some(path) = path_opt {
-            if path.exists() {
-                let meta = std::fs::metadata(&path)?;
-                let curr_len = meta.len();
-                let last = self
-                    .config_last_modified
-                    .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_last_modified));
-                let last_len = self
-                    .config_file_len
-                    .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_file_len));
-                if let (Some(last), Ok(curr)) = (last, meta.modified()) {
-                    if curr == last && last_len == Some(curr_len) {
-                        return Ok(false);
-                    }
-                }
-                let curr_mtime = meta.modified().ok();
-                self.config_last_modified = curr_mtime;
-                self.config_file_len = Some(curr_len);
-                let new_config = Config::load_from_file(&path)?;
-                if let Some(dashboard) = &mut self.dashboard {
-                    dashboard.config = new_config.clone();
-                    let mut templates: Vec<String> = new_config.templates.keys().cloned().collect();
-                    templates.sort();
-                    dashboard.templates = templates;
-                    dashboard.config_path = Some(path.clone());
-                    dashboard.config_last_modified = curr_mtime;
-                    dashboard.config_file_len = Some(curr_len);
-                }
-                self.config = new_config;
-                if self.config_path.is_none() {
-                    self.config_path = Some(path);
-                }
-                return Ok(true);
-            }
+        let Some(reloaded) = Config::reload_if_changed(
+            current_path.as_deref(),
+            FileStamp::from_legacy(last_modified, last_len),
+            &self.cwd,
+            dynamic,
+        )?
+        else {
+            return Ok(false);
+        };
+
+        self.config = reloaded.config;
+        self.config_path = Some(reloaded.path.clone());
+        self.config_last_modified = reloaded.stamp.modified;
+        self.config_file_len = reloaded.stamp.len;
+
+        if let Some(dashboard) = &mut self.dashboard {
+            dashboard.config = self.config.clone();
+            let mut templates: Vec<String> = self.config.templates.keys().cloned().collect();
+            templates.sort();
+            dashboard.templates = templates;
+            dashboard.config_path = Some(reloaded.path);
+            dashboard.config_last_modified = reloaded.stamp.modified;
+            dashboard.config_file_len = reloaded.stamp.len;
         }
-        Ok(false)
+
+        Ok(true)
     }
 
     /// Sets the working directory on `TuiApp`.
@@ -1013,9 +1030,9 @@ impl TuiApp {
     ) {
         if let Some(mut dashboard) = self.dashboard.take() {
             let action = handler(&mut dashboard);
-            if self.config != dashboard.config {
+            if self.config != dashboard.config || self.config_path != dashboard.config_path {
                 self.config = dashboard.config.clone();
-                if self.config_path.is_none() && dashboard.config_path.is_some() {
+                if dashboard.config_path.is_some() {
                     self.config_path = dashboard.config_path.clone();
                 }
                 self.config_last_modified = dashboard.config_last_modified;
@@ -1328,8 +1345,9 @@ impl TuiApp {
     pub fn refresh_dashboard(&mut self) {
         let _ = self.reload_config();
         let running = self.running_sessions_map();
-        let mut new_dashboard =
-            DashboardState::from_env(&self.config, &self.cwd).with_running_sessions(running);
+        let mut new_dashboard = DashboardState::from_env(&self.config, &self.cwd)
+            .with_running_sessions(running)
+            .with_dynamic_config_resolution(self.dynamic_config_resolution);
         if let Some(ref path) = self.config_path {
             new_dashboard = new_dashboard.with_config_path(path.clone());
         }
