@@ -91,9 +91,64 @@ fn clamp_dim(dim: u16) -> NonZeroU16 {
     NonZeroU16::new(dim).unwrap_or(NonZeroU16::MIN)
 }
 
+/// A clipboard write requested by a child process with OSC 52 (`ESC ] 52 ; <ty> ; <base64> BEL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardWrite {
+    /// Selection targets (e.g. `c` for clipboard, `p` for primary); empty means the default.
+    pub selection: Vec<u8>,
+    /// Base64-encoded payload, exactly as the child sent it.
+    pub data: Vec<u8>,
+}
+
+impl ClipboardWrite {
+    /// Encodes the request as a BEL-terminated OSC 52 sequence for the host terminal.
+    ///
+    /// An empty selection is written as `c` (the system clipboard), which is what the empty
+    /// selector means and what Windows terminals understand.
+    pub fn to_osc52(&self) -> Vec<u8> {
+        let selection: &[u8] = if self.selection.is_empty() {
+            b"c"
+        } else {
+            &self.selection
+        };
+        let mut out = Vec::with_capacity(self.data.len() + selection.len() + 6);
+        out.extend_from_slice(b"\x1b]52;");
+        out.extend_from_slice(selection);
+        out.push(b';');
+        out.extend_from_slice(&self.data);
+        out.push(0x07);
+        out
+    }
+}
+
+/// `vt100` callbacks that collect child requests meant for the host terminal.
+///
+/// Only OSC 52 clipboard *writes* are collected. Clipboard *reads* (`ESC ] 52 ; c ; ?`) are
+/// deliberately ignored: answering them would let any child process read the user's clipboard.
+/// `vt100` only reports a write when the selector and payload are restricted to the selection
+/// and base64 alphabets, so the bytes are safe to re-emit verbatim.
+#[derive(Debug, Default)]
+pub struct HostPassthrough {
+    clipboard: Vec<ClipboardWrite>,
+}
+
+impl vt100::Callbacks for HostPassthrough {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        tracing::debug!(
+            selection_len = ty.len(),
+            data_len = data.len(),
+            "captured OSC 52 clipboard write"
+        );
+        self.clipboard.push(ClipboardWrite {
+            selection: ty.to_vec(),
+            data: data.to_vec(),
+        });
+    }
+}
+
 /// An in-memory virtual terminal screen backed by a VT100 / ANSI escape sequence parser.
 pub struct VtScreen {
-    parser: Parser,
+    parser: Parser<HostPassthrough>,
 }
 
 impl VtScreen {
@@ -108,13 +163,23 @@ impl VtScreen {
     /// Creates a new virtual screen with custom scrollback history length (clamping `0` dimensions to `1`).
     pub fn with_scrollback(cols: u16, rows: u16, scrollback: usize) -> Self {
         Self {
-            parser: Parser::new(clamp_dim(rows), clamp_dim(cols), scrollback),
+            parser: Parser::new_with_callbacks(
+                clamp_dim(rows),
+                clamp_dim(cols),
+                scrollback,
+                HostPassthrough::default(),
+            ),
         }
     }
 
     /// Feeds raw terminal output bytes (including ANSI escape codes) into the virtual terminal parser.
     pub fn process(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
+    }
+
+    /// Drains the OSC 52 clipboard writes collected since the last call, oldest first.
+    pub fn take_clipboard_requests(&mut self) -> Vec<ClipboardWrite> {
+        std::mem::take(&mut self.parser.callbacks_mut().clipboard)
     }
 
     /// Resizes the virtual terminal grid to the new column and row dimensions.
@@ -242,12 +307,12 @@ impl VtScreen {
     }
 
     /// Returns a reference to the underlying `vt100::Parser`.
-    pub fn parser(&self) -> &Parser {
+    pub fn parser(&self) -> &Parser<HostPassthrough> {
         &self.parser
     }
 
     /// Returns a mutable reference to the underlying `vt100::Parser`.
-    pub fn parser_mut(&mut self) -> &mut Parser {
+    pub fn parser_mut(&mut self) -> &mut Parser<HostPassthrough> {
         &mut self.parser
     }
 }
@@ -546,5 +611,80 @@ mod tests {
         // A chunk ending exactly on a complete query must consume it, not carry it over.
         assert_eq!(dsr.responses(b"out\x1b[6n"), b"\x1b[1;1R".to_vec());
         assert!(dsr.responses(b"more output").is_empty());
+    }
+
+    #[test]
+    fn test_osc52_copy_with_bel_terminator_is_captured() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"\x1b]52;c;aGVsbG8=\x07");
+        let requests = screen.take_clipboard_requests();
+        assert_eq!(
+            requests,
+            vec![ClipboardWrite {
+                selection: b"c".to_vec(),
+                data: b"aGVsbG8=".to_vec(),
+            }]
+        );
+        assert_eq!(requests[0].to_osc52(), b"\x1b]52;c;aGVsbG8=\x07".to_vec());
+    }
+
+    #[test]
+    fn test_osc52_copy_with_st_terminator_is_captured() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"\x1b]52;p;d29ybGQ=\x1b\\");
+        let requests = screen.take_clipboard_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].to_osc52(), b"\x1b]52;p;d29ybGQ=\x07".to_vec());
+    }
+
+    #[test]
+    fn test_osc52_copy_with_empty_selector_defaults_to_clipboard() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"\x1b]52;;aGk=\x07");
+        let requests = screen.take_clipboard_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].to_osc52(), b"\x1b]52;c;aGk=\x07".to_vec());
+    }
+
+    #[test]
+    fn test_osc52_copy_split_across_process_calls_is_captured() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"before\x1b]52;c;aGVs");
+        assert!(screen.take_clipboard_requests().is_empty());
+        screen.process(b"bG8=\x07after");
+        let requests = screen.take_clipboard_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].data, b"aGVsbG8=".to_vec());
+    }
+
+    #[test]
+    fn test_take_clipboard_requests_drains_queue() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x07");
+        assert_eq!(screen.take_clipboard_requests().len(), 2);
+        assert!(screen.take_clipboard_requests().is_empty());
+    }
+
+    #[test]
+    fn test_osc52_query_is_not_captured() {
+        // Reading the host clipboard on behalf of a child is deliberately unsupported.
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"\x1b]52;c;?\x07");
+        assert!(screen.take_clipboard_requests().is_empty());
+    }
+
+    #[test]
+    fn test_plain_output_produces_no_clipboard_requests() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"hello\r\n\x1b[1;31mred\x1b[0m\x1b]2;title\x07");
+        assert!(screen.take_clipboard_requests().is_empty());
+    }
+
+    #[test]
+    fn test_osc52_does_not_affect_screen_contents() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"left\x1b]52;c;aGVsbG8=\x07right");
+        assert_eq!(screen.contents(), "leftright");
+        assert_eq!(screen.cursor_position(), (9, 0));
     }
 }
