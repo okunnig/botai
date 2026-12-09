@@ -30,8 +30,8 @@ use crate::config::{Config, ConfigError, FileStamp};
 use crate::notify::NotificationService;
 use crate::project::ProjectBuilder;
 use crate::session::{
-    ProjectSession, PtyConfig, PtySession, PtyWaker, SessionRegistry, SessionStatus, VtScreen,
-    DEFAULT_VIEWPORT,
+    ClipboardWrite, ProjectSession, PtyConfig, PtySession, PtyWaker, SessionRegistry,
+    SessionStatus, VtScreen, DEFAULT_VIEWPORT,
 };
 use crate::tui::creation_modal::{CreationModalAction, ProjectCreationModal};
 use crate::tui::dashboard::{
@@ -78,6 +78,41 @@ pub struct TuiApp {
     pub dynamic_config_resolution: bool,
     pub update_rx: Option<std::sync::mpsc::Receiver<UpdateStatus>>,
     pub update_notice: Option<String>,
+    /// Where host-terminal passthrough bytes (OSC 52 clipboard writes) go. `None` drops them,
+    /// which keeps `TestBackend`-driven tests from writing to the real stdout; `run` sets stdout.
+    pub host_writer: Option<Box<dyn std::io::Write>>,
+    /// Passthrough bytes collected from child sessions, written after the next frame is drawn.
+    pub pending_host_output: Vec<u8>,
+    /// Whether botai runs inside tmux, so passthrough sequences need DCS wrapping.
+    pub in_tmux: bool,
+}
+
+/// Wraps an escape sequence in tmux DCS passthrough (`ESC P tmux; ... ESC \`).
+///
+/// tmux only forwards the payload to the outer terminal when every `ESC` inside is doubled.
+pub fn wrap_tmux_passthrough(seq: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len() + 10);
+    out.extend_from_slice(b"\x1bPtmux;");
+    for &b in seq {
+        if b == 0x1b {
+            out.push(0x1b);
+        }
+        out.push(b);
+    }
+    out.extend_from_slice(b"\x1b\\");
+    out
+}
+
+/// Appends the host-terminal encoding of each clipboard write to `out`.
+pub fn encode_clipboard_writes(reqs: &[ClipboardWrite], in_tmux: bool, out: &mut Vec<u8>) {
+    for req in reqs {
+        let seq = req.to_osc52();
+        if in_tmux {
+            out.extend_from_slice(&wrap_tmux_passthrough(&seq));
+        } else {
+            out.extend_from_slice(&seq);
+        }
+    }
 }
 
 /// Whether botai pushed kitty keyboard flags, so exactly one matching pop is emitted.
@@ -299,7 +334,29 @@ impl TuiApp {
             dynamic_config_resolution: false,
             update_rx: None,
             update_notice: None,
+            host_writer: None,
+            pending_host_output: Vec::new(),
+            in_tmux: false,
         }
+    }
+
+    /// Writes pending passthrough bytes to the host terminal, best effort.
+    ///
+    /// The buffer is cleared whether or not a writer is set or the write succeeds, so a missing
+    /// or broken host never makes it grow without bound or stops the event loop.
+    pub fn flush_host_output(&mut self) {
+        if self.pending_host_output.is_empty() {
+            return;
+        }
+        if let Some(writer) = self.host_writer.as_mut() {
+            let result = writer
+                .write_all(&self.pending_host_output)
+                .and_then(|()| writer.flush());
+            if let Err(e) = result {
+                tracing::debug!(error = %e, "failed to write passthrough bytes to host terminal");
+            }
+        }
+        self.pending_host_output.clear();
     }
 
     /// Attaches the receiver of a background update check started by `update::spawn_startup_check`.
@@ -565,7 +622,10 @@ impl TuiApp {
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
 
+        self.in_tmux = in_tmux;
+        self.host_writer = Some(Box::new(io::stdout()));
         let res = self.run_loop(&mut terminal);
+        self.host_writer = None;
 
         if in_tmux {
             let _ =
@@ -705,6 +765,9 @@ impl TuiApp {
 
                 dirty = false;
             }
+
+            // After the frame, so passthrough never interleaves with ratatui's output.
+            self.flush_host_output();
 
             // 4. Handle raw input bytes with timeout up to tick_rate
             let timeout = self.tick_rate.saturating_sub(last_tick.elapsed());
@@ -907,6 +970,13 @@ impl TuiApp {
                 if !bytes.is_empty() {
                     changed = true;
                     session.vt_mut().process(&bytes);
+                    // Any session, not just the focused one: copying is a user action.
+                    let clipboard = session.vt_mut().take_clipboard_requests();
+                    encode_clipboard_writes(
+                        &clipboard,
+                        self.in_tmux,
+                        &mut self.pending_host_output,
+                    );
                     let notifs = session.tracker.process_bytes(&bytes);
                     session.project_session.set_status(session.tracker.status());
 
@@ -4626,5 +4696,173 @@ repos = []
         app.handle_input_bytes(b"\x00x");
         assert!(app.should_quit);
         assert!(app.quit_modal.is_none());
+    }
+
+    /// In-memory `Write` sink shared with the test so written host bytes can be inspected.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("host gone"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("host gone"))
+        }
+    }
+
+    #[test]
+    fn test_wrap_tmux_passthrough_doubles_escapes() {
+        assert_eq!(
+            wrap_tmux_passthrough(b"\x1b]52;c;aGk=\x07"),
+            b"\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\".to_vec()
+        );
+        assert_eq!(
+            wrap_tmux_passthrough(b"\x1bX\x1b"),
+            b"\x1bPtmux;\x1b\x1bX\x1b\x1b\x1b\\".to_vec()
+        );
+    }
+
+    #[test]
+    fn test_encode_clipboard_writes_plain_and_tmux() {
+        let reqs = vec![
+            ClipboardWrite {
+                selection: b"c".to_vec(),
+                data: b"YQ==".to_vec(),
+            },
+            ClipboardWrite {
+                selection: Vec::new(),
+                data: b"Yg==".to_vec(),
+            },
+        ];
+
+        let mut plain = Vec::new();
+        encode_clipboard_writes(&reqs, false, &mut plain);
+        assert_eq!(plain, b"\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x07".to_vec());
+
+        let mut tmux = Vec::new();
+        encode_clipboard_writes(&reqs[..1], true, &mut tmux);
+        assert_eq!(tmux, b"\x1bPtmux;\x1b\x1b]52;c;YQ==\x07\x1b\\".to_vec());
+    }
+
+    #[test]
+    fn test_new_app_has_no_host_writer() {
+        // Tests drive TestBackend; nothing may reach the real stdout behind its back.
+        let app = TuiApp::new(SessionRegistry::new());
+        assert!(app.host_writer.is_none());
+        assert!(app.pending_host_output.is_empty());
+    }
+
+    #[test]
+    fn test_flush_host_output_writes_and_clears_buffer() {
+        let mut app = TuiApp::new(SessionRegistry::new());
+        let sink = SharedBuf::default();
+        app.host_writer = Some(Box::new(sink.clone()));
+
+        let mut screen = VtScreen::new(80, 24);
+        screen.process(b"text\x1b]52;c;aGVsbG8=\x07");
+        encode_clipboard_writes(
+            &screen.take_clipboard_requests(),
+            false,
+            &mut app.pending_host_output,
+        );
+        app.flush_host_output();
+
+        assert_eq!(*sink.0.lock().unwrap(), b"\x1b]52;c;aGVsbG8=\x07".to_vec());
+        assert!(app.pending_host_output.is_empty());
+
+        app.flush_host_output();
+        assert_eq!(
+            sink.0.lock().unwrap().len(),
+            b"\x1b]52;c;aGVsbG8=\x07".len()
+        );
+    }
+
+    #[test]
+    fn test_flush_host_output_without_writer_discards_buffer() {
+        let mut app = TuiApp::new(SessionRegistry::new());
+        app.pending_host_output
+            .extend_from_slice(b"\x1b]52;c;YQ==\x07");
+        app.flush_host_output();
+        assert!(app.pending_host_output.is_empty());
+    }
+
+    #[test]
+    fn test_flush_host_output_write_error_is_swallowed_and_clears_buffer() {
+        let mut app = TuiApp::new(SessionRegistry::new());
+        app.host_writer = Some(Box::new(FailingWriter));
+        app.pending_host_output
+            .extend_from_slice(b"\x1b]52;c;YQ==\x07");
+        app.flush_host_output();
+        assert!(app.pending_host_output.is_empty());
+    }
+
+    #[test]
+    fn test_process_pty_streams_forwards_osc52_from_child_to_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        #[cfg(windows)]
+        let (cmd, args) = (
+            "powershell.exe",
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Out.Write([char]27 + ']52;c;Ym90YWk=' + [char]7); Start-Sleep -Milliseconds 500",
+            ],
+        );
+        #[cfg(not(windows))]
+        let (cmd, args) = (
+            "sh",
+            vec!["-c", "printf '\\033]52;c;Ym90YWk=\\007'; sleep 0.5"],
+        );
+
+        let mut registry = SessionRegistry::new();
+        let config = PtyConfig::new(cmd, tmp.path()).with_args(args);
+        let pty = PtySession::spawn(config).unwrap();
+        registry
+            .add(
+                ProjectSession::new("proj-osc52", "ws", "mock"),
+                pty,
+                VtScreen::new(80, 24),
+            )
+            .unwrap();
+
+        let mut app = TuiApp::new(registry);
+        let sink = SharedBuf::default();
+        app.host_writer = Some(Box::new(sink.clone()));
+
+        let expected = b"\x1b]52;c;Ym90YWk=\x07";
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            app.process_pty_streams();
+            app.flush_host_output();
+            if sink
+                .0
+                .lock()
+                .unwrap()
+                .windows(expected.len())
+                .any(|w| w == expected)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "OSC 52 never reached the host writer: {:?}",
+            String::from_utf8_lossy(&sink.0.lock().unwrap())
+        );
     }
 }
